@@ -27,7 +27,7 @@ import sys
 import time
 
 import influxdb_client
-from influxdb_client import Point
+from influxdb_client import Point, WritePrecision
 from influxdb_client.client.write_api import SYNCHRONOUS
 
 import netflow_v5
@@ -118,6 +118,18 @@ def sflow_to_canonical(flow):
 
 
 # ---- InfluxDB point building ----------------------------------------------
+_POINT_SEQ_NS = 0
+
+
+def _next_point_ts_ns():
+    """Strictly increasing arrival timestamp (ns). time_ns() can repeat
+    inside one busy datagram, so clamp to prev+1."""
+    global _POINT_SEQ_NS
+    now = time.time_ns()
+    _POINT_SEQ_NS = max(now, _POINT_SEQ_NS + 1)
+    return _POINT_SEQ_NS
+
+
 def record_to_point_data(rec):
     """Canonical record -> plain dict {tags, fields} (unit-testable
     without an InfluxDB client)."""
@@ -164,7 +176,14 @@ def point_from_data(data):
         p = p.tag(k, v)
     for k, v in data["fields"].items():
         p = p.field(k, v)
-    return p
+    # Points carry no distinguishing timestamp of their own. Without an
+    # explicit time, InfluxDB stamps every row of one write request with the
+    # same ingestion timestamp, so flows sharing MACHINE/ROUTER/proto tags
+    # overwrite each other in storage (silent data loss — observed: 53
+    # records in, 25 points stored). Assign a strictly increasing arrival
+    # timestamp per point instead; uniqueness also fixes multi-datagram
+    # bursts that used to need INFLX_SEPARATE_POINTS.
+    return p.time(_next_point_ts_ns(), write_precision=WritePrecision.NS)
 
 
 # ---- main loop ------------------------------------------------------------

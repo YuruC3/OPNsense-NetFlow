@@ -18,19 +18,23 @@ if ! id -u "$USER" >/dev/null 2>&1; then
     adduser -D -u "$PUID" -G "$GROUP" "$USER"
 fi
 
-# Download IP2Location database
-if [[ -n "$IP2LOC_TOKEN" ]]; then
-    wget -O "$CHOWNPATH"/IP2LOCATION-LITE-DB9.BIN "https://www.ip2location.com/download/?token="$IP2LOC_TOKEN"&file=DB9LITEBIN"
+# Download IP2Location database (optional; country lookups stay off without it)
+if [ -n "$IP2LOC_TOKEN" ]; then
+    wget -q -O "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp" \
+        "https://www.ip2location.com/download/?token=${IP2LOC_TOKEN}&file=DB9LITEBIN" \
+        && [ -s "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp" ] \
+        && mv "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp" "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN" \
+        || { echo "[entrypoint] IP2Location download failed; continuing without it"; rm -f "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp"; }
 fi
 
-# Fix permissions (only do this on /app/API)
+# Fix permissions
 chown -R "$PUID:$PGID" "$CHOWNPATH"
 
-# Create an updater process
+# Periodic DB updater
 (
 while true; do
     sleep 12h
-    su-exec "$PUID:$PGID" "/bin/sh" "$CHOWNPATH"/updateIP2Lbin.sh || true
+    su-exec "$PUID:$PGID" /bin/sh "$CHOWNPATH/updateIP2Lbin.sh" || true
 done
 ) &
 

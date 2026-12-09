@@ -1,29 +1,26 @@
-#!/bin/bash
+#!/bin/sh
 
 # -----------------------------
-# IP2Location DB1 Updater
+# IP2Location LITE DB9 updater
+# Called by entrypoint.sh every 12h; needs $IP2LOC_TOKEN and $CHOWNPATH.
 # -----------------------------
 
-# Change this URL to your personal download link if needed
-DOWNLOAD_URL="https://www.ip2location.com/download/?token="$IP2LOC_TOKEN"&file=DB9LITEBIN"
+BIN_FILE="${CHOWNPATH:-/netflowParser}/IP2LOCATION-LITE-DB9.BIN"
 
-# Define filenames
-ZIP_FILE="IP2LOCATION-LITE-DB9.BIN.ZIP"
-BIN_FILE="IP2LOCATION-LITE-DB9.BIN"
+if [ -z "$IP2LOC_TOKEN" ]; then
+    echo "updateIP2Lbin: IP2LOC_TOKEN not set, nothing to do."
+    exit 0
+fi
 
-echo "Downloading latest IP2Location DB1..."
-wget -O "$CHOWNPATH"/"$BIN_FILE"
+echo "Downloading latest IP2Location LITE DB9..."
+wget -q -O "${BIN_FILE}.tmp" \
+    "https://www.ip2location.com/download/?token=${IP2LOC_TOKEN}&file=DB9LITEBIN"
 
-echo "Unzipping BIN file..."
-unzip -o "$ZIP_FILE"
-
-if [ ! -f "$BIN_FILE" ]; then
-    echo "Unzip failed or $BIN_FILE not found."
+if [ ! -s "${BIN_FILE}.tmp" ]; then
+    echo "updateIP2Lbin: download failed or empty."
+    rm -f "${BIN_FILE}.tmp"
     exit 1
 fi
 
-echo "Cleaning up ZIP..."
-rm "$ZIP_FILE"
-
-echo "Update complete. BIN file ready: $BIN_FILE"
-
+mv "${BIN_FILE}.tmp" "${BIN_FILE}"
+echo "Update complete. BIN file ready: ${BIN_FILE}"

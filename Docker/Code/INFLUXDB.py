@@ -1,159 +1,284 @@
-import netflow, socket, json, time, os, influxdb_client, ipaddress
-from influxdb_client import InfluxDBClient, Point, WritePrecision
-from influxdb_client.client.write_api import SYNCHRONOUS, ASYNCHRONOUS, WriteOptions
-from datetime import timedelta
+#!/usr/bin/env python3
+"""
+NetFlow v5 + sFlow v5 collector -> InfluxDB writer.
+
+Listens for:
+  - NetFlow v5 export packets on NETFLOW_PORT (default 2055/udp)
+  - sFlow v5 datagrams        on SFLOW_PORT  (default 6343/udp)
+(VyOS sends sFlow; OPNsense/softflowd legacy setups send NetFlow v5.
+Both are decoded and written to the same measurement/fields, so existing
+Grafana dashboards keep working; sFlow adds sampleRate/frameLen/
+inptName/outptName fields.)
+
+Environment (see NetFlowInflux.env):
+  INFLUX_TOKEN, INFLUX_BUCKET, INFLUX_ORG, INFLUX_URL, INFLUX_MEASUREMENT
+      (legacy short names token/bucket/org/url/measurement also accepted)
+  INFLUX_MACHINE_TAG, INFLUX_ROUTER_TAG   (default: hostname)
+  NETFLOW_PORT / SFLOW_PORT               (set one to "off" to disable)
+  INFLX_SEPARATE_POINTS                   seconds to sleep between writes
+  USE_IP2LOC                              "1" enables country lookups
+"""
+
+import ipaddress
+import os
+import select
+import socket
+import sys
+import time
+
+import influxdb_client
+from influxdb_client import Point, WritePrecision
+from influxdb_client.client.write_api import SYNCHRONOUS
+
+import netflow_v5
+import sflow
 from proto import manWhatTheProto
-from IP2Loc import ermWhatTheCountry
-from whatDomain import ermWhatATheIpFromDomainYaCrazy, ermWhatAAAATheIpFromDomainYaCrazy
-from typing import Annotated
 
-# Netentry preconf
-# WHAT_THE_NETFLOW_PORT: Final[int] = os.getenv("WHAT_THE_NETFLOW_PORT", "2055")
-WHAT_THE_NETFLOW_PORT = 2055
-WHAT_THE_NETFLOW_IP = "0.0.0.0"
+try:
+    import IP2Loc
+except ImportError:  # pragma: no cover
+    IP2Loc = None
 
 
-# INFLUXDB config
-
-token: Final[str] = os.getenv("token", "NotPresent")
-# token = "apg1gysUeCcxdcRTMmosJTenbEppmUNi9rXlANDB2oNadBdWAu2GVTDc_q_dyo0iyYsckKaOvPRm6ba2NK0y_A==" 
-bucket: Final[str] = os.getenv("bucket", "NotPresent")
-# bucket = "NETFLOW-7"
-org: Final[str] = os.getenv("org", "NotPresent")
-# org = "staging"
-url: Final[str] = os.getenv("url", "NotPresent")
-# url = "http://localhost:8086"
-measurement: Final[str] = os.getenv("measurement", "OPNsense-NetFlow-Parser")
-# measurement = "testNetFlowPython"
-MACHINE_TAG: Final[str] = os.getenv("MACHINE_TAG", socket.gethostname())
-# MACHINE_TAG = "YUKIKAZE"
-ROUTER_TAG: Final[str] = os.getenv("ROUTER_TAG", socket.gethostname())
-# ROUTER_TAG = "HQ"
-INFLX_SEPARATE_POINTS: Final[float] = os.getenv("INFLX_SEPARATE_POINTS", 0.1)
-# INFLX_SEPARATE_POINTS = 0.1
-
-# Emulate sFlow behaviour 
-SAMPLING_SIZE: Final(int) = os.getenv("SAMPLING_SIZE", 100)
-
-# Initialize InfluxDB client and influxdb API
-inflxdb_client = influxdb_client.InfluxDBClient(url=url, token=token, org=org)
-write_api = inflxdb_client.write_api(write_options=SYNCHRONOUS)
-
-# Other preconf
-bigDict = {}
-inflxdb_Datazz_To_Send = []
-
-# Bind
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.bind((WHAT_THE_NETFLOW_IP, WHAT_THE_NETFLOW_PORT)) 
-
-print("Ready")
+def _env(*names, default=None):
+    for n in names:
+        v = os.getenv(n)
+        if v not in (None, ""):
+            return v
+    return default
 
 
-# Flightchecks
-flightlist = [token, bucket, org, url]
+# ---- config ---------------------------------------------------------------
+TOKEN = _env("INFLUX_TOKEN", "token", default="NotPresent")
+BUCKET = _env("INFLUX_BUCKET", "bucket", default="NotPresent")
+ORG = _env("INFLUX_ORG", "org", default="NotPresent")
+URL = _env("INFLUX_URL", "url", default="NotPresent")
+MEASUREMENT = _env("INFLUX_MEASUREMENT", "measurement",
+                   default="OPNsense-NetFlow-Parser")
+MACHINE_TAG = _env("INFLUX_MACHINE_TAG", "MACHINE_TAG",
+                   default=socket.gethostname())
+ROUTER_TAG = _env("INFLUX_ROUTER_TAG", "ROUTER_TAG",
+                  default=socket.gethostname())
+INFLX_SEPARATE_POINTS = float(_env("INFLX_SEPARATE_POINTS", default="0"))
+USE_IP2LOC = _env("USE_IP2LOC", default="0") == "1"
+NETFLOW_PORT = _env("NETFLOW_PORT", "WHAT_THE_NETFLOW_PORT", default="2055")
+SFLOW_PORT = _env("SFLOW_PORT", default="6343")
+BIND_IP = _env("BIND_IP", "WHAT_THE_NETFLOW_IP", default="0.0.0.0")
 
-if "NotPresent" in flightlist:
-    return 1
-
-
-while True:
-    # Get netentry data ig?
-    payload, client = sock.recvfrom(4096)  # experimental, tested with 1464 bytes
-    p = netflow.parse_packet(payload)  # Test result: <ExportPacket v5 with 30 records>
-    #print(p.entrys)  # Test result: 5
-
-    #yesyes = p.flows
-    #print(yesyes.data)
-    #exit()
-
-   
-    
-    for i, entry in enumerate(p.flows, 1):
-        # prep dict
-        #tmpEntry = str(entry)
-        #tmpEntry = tmpEntry[22:-1]
-        #tmpEntry2 = tmpEntry.replace("'", '"')
-    
-        #print(tmpEntry2)
-        #print(entry
-        #exit()
-        #dictEntry = json.loads(tmpEntry2)
-        #bigDict[i] = (dictEntry)
-    
-    
-        # take data out from netentry 
-        inEntry = entry.data
-
-        print(inEntry)
-        exit()
-    
-        # Convert IPs and time duration 
-        # IPs
-        inEntry["IPV4_SRC_ADDR"] = str(ipaddress.IPv4Address(inEntry["IPV4_SRC_ADDR"]))
-        inEntry["IPV4_DST_ADDR"] = str(ipaddress.IPv4Address(inEntry["IPV4_DST_ADDR"]))
-        inEntry["NEXT_HOP"] = str(ipaddress.IPv4Address(inEntry["NEXT_HOP"]))
-        
-        # Convert time from ms to HH:MM:SS
-        first = int(inEntry["FIRST_SWITCHED"])
-        last = int(inEntry["LAST_SWITCHED"])
-        
-        inEntry["FIRST_SWITCHED_HR"] = str(timedelta(milliseconds=first))
-        inEntry["LAST_SWITCHED_HR"] = str(timedelta(milliseconds=last))
-    
-    
-        # Prep InfluxDB data
-        inflxdb_Data_To_Send = (
-            influxdb_client.Point(f"{measurement}-script")
-            .tag("MACHINE", MACHINE_TAG)
-            .tag("ROUTER", ROUTER_TAG)
-            .field("dstAddr", inEntry["IPV4_DST_ADDR"])
-            .field("srcAddr", inEntry["IPV4_SRC_ADDR"])
-            .field("nextHop", inEntry["NEXT_HOP"])
-            .field("inptInt", inEntry["INPUT"])
-            .field("outptInt", inEntry["OUTPUT"])
-            .field("inPackt", inEntry["IN_PACKETS"])
-            .field("outPakt", inEntry["IN_OCTETS"])
-            .field("frstSwtchd", inEntry["FIRST_SWITCHED"])
-            .field("lstSwtchd", inEntry["LAST_SWITCHED"])
-            .field("srcPort", inEntry["SRC_PORT"])
-            .field("dstPort", inEntry["DST_PORT"])
-            .field("tcpFlags", inEntry["TCP_FLAGS"])
-            .tag("proto", manWhatTheProto(int(inEntry["PROTO"])))
-            .field("tos", inEntry["TOS"])
-            .field("srcAS", inEntry["SRC_AS"])
-            .field("dstAS", inEntry["DST_AS"])
-            .field("srcMask", inEntry["SRC_MASK"])
-            .field("dstMask", inEntry["DST_MASK"])
-            .field("dstCntr", ermWhatTheCountry(str(inEntry["IPV4_DST_ADDR"])))
-            .field("srcCntr", ermWhatTheCountry(str(inEntry["IPV4_SRC_ADDR"])))
-        )
-
-        inflxdb_Datazz_To_Send.append(inflxdb_Data_To_Send)
-    
-        #i+=1
-        #type(tmpEntry)
-        #print(dictEntry)
-        #print(tmpEntry.lstrip(20))
-    
-        print("----------------")
-        bigDict[i] = (inEntry)
-
-    # end while True
-       
-    print()
-    print(bigDict)
-    exit()
-    
-    # Send data to InfluxDB
-    write_api.write(bucket=bucket, org="staging", record=inflxdb_Data_To_Send)
-    time.sleep(INFLX_SEPARATE_POINTS) # separate points 
-
-    print(f"{len(bigDict)} <--- This many entrys")
+RECORD_STAT_EVERY = int(_env("RECORD_STAT_EVERY", default="1000"))
 
 
-    # Clean up before another loop
-    bigDict.clear()
-    inflxdb_Datazz_To_Send.clear()
+# ---- country lookups ------------------------------------------------------
+def country_of(ip_str):
+    if not USE_IP2LOC or IP2Loc is None or not ip_str:
+        return ""
+    try:
+        if ipaddress.ip_address(ip_str).is_private:
+            return ""
+    except ValueError:
+        return ""
+    try:
+        return IP2Loc.ermWhatTheCountry(ip_str) or ""
+    except Exception:
+        return ""
 
-    #print(bigDict)
+
+# ---- record normalisation -------------------------------------------------
+def netflow_v5_to_canonical(flow, header):
+    """NetFlow v5 record dict -> canonical pipeline record."""
+    return {
+        "srcAddr": str(ipaddress.IPv4Address(flow["IPV4_SRC_ADDR"])),
+        "dstAddr": str(ipaddress.IPv4Address(flow["IPV4_DST_ADDR"])),
+        "nextHop": str(ipaddress.IPv4Address(flow["NEXT_HOP"])),
+        "inptInt": flow["INPUT"],
+        "outptInt": flow["OUTPUT"],
+        "inPackt": flow["IN_PACKETS"],
+        "outPakt": flow["IN_OCTETS"],
+        "frstSwtchd": flow["FIRST_SWITCHED"],
+        "lstSwtchd": flow["LAST_SWITCHED"],
+        "srcPort": flow["SRC_PORT"],
+        "dstPort": flow["DST_PORT"],
+        "tcpFlags": flow["TCP_FLAGS"],
+        "protoNum": flow["PROTO"],
+        "tos": flow["TOS"],
+        "srcAS": flow["SRC_AS"],
+        "dstAS": flow["DST_AS"],
+        "srcMask": flow["SRC_MASK"],
+        "dstMask": flow["DST_MASK"],
+        "sampleRate": header.get("sampling_interval", 0),
+        "source": "netflow_v5",
+    }
+
+
+# sflow.parse_datagram() flow dicts already use the canonical names.
+def sflow_to_canonical(flow):
+    rec = dict(flow)
+    rec["source"] = "sflow"
+    return rec
+
+
+# ---- InfluxDB point building ----------------------------------------------
+_POINT_SEQ_NS = 0
+
+
+def _next_point_ts_ns():
+    """Strictly increasing arrival timestamp (ns). time_ns() can repeat
+    inside one busy datagram, so clamp to prev+1."""
+    global _POINT_SEQ_NS
+    now = time.time_ns()
+    _POINT_SEQ_NS = max(now, _POINT_SEQ_NS + 1)
+    return _POINT_SEQ_NS
+
+
+def record_to_point_data(rec):
+    """Canonical record -> plain dict {tags, fields} (unit-testable
+    without an InfluxDB client)."""
+    tags = {"MACHINE": MACHINE_TAG, "ROUTER": ROUTER_TAG}
+    fields = {
+        "dstAddr": rec.get("dstAddr") or "",
+        "srcAddr": rec.get("srcAddr") or "",
+        "nextHop": rec.get("nextHop") or "",
+        "inPackt": int(rec.get("inPackt") or 0),
+        "outPakt": int(rec.get("outPakt") or 0),
+        "srcPort": int(rec.get("srcPort") or 0),
+        "dstPort": int(rec.get("dstPort") or 0),
+        "tcpFlags": int(rec.get("tcpFlags") or 0),
+        "tos": int(rec.get("tos") or 0),
+        "srcAS": int(rec.get("srcAS") or 0),
+        "dstAS": int(rec.get("dstAS") or 0),
+        "srcMask": int(rec.get("srcMask") or 0),
+        "dstMask": int(rec.get("dstMask") or 0),
+        "dstCntr": country_of(rec.get("dstAddr")),
+        "srcCntr": country_of(rec.get("srcAddr")),
+        "proto": int(rec.get("protoNum") or 0),
+    }
+    tags["proto"] = manWhatTheProto(int(rec.get("protoNum") or 0)) or "OTHER"
+    for key in ("inptInt", "outptInt", "frstSwtchd", "lstSwtchd", "frameLen"):
+        v = rec.get(key)
+        if v is not None:
+            fields[key] = int(v)
+    for key in ("inptName", "outptName"):
+        v = rec.get(key)
+        if v:
+            fields[key] = str(v)
+    if rec.get("sampleRate"):
+        fields["sampleRate"] = int(rec["sampleRate"])
+    if rec.get("vlanIn"):
+        fields["vlanIn"] = int(rec["vlanIn"])
+    if rec.get("vlanOut"):
+        fields["vlanOut"] = int(rec["vlanOut"])
+    return {"tags": tags, "fields": fields}
+
+
+def point_from_data(data):
+    p = Point(f"{MEASUREMENT}-script")
+    for k, v in data["tags"].items():
+        p = p.tag(k, v)
+    for k, v in data["fields"].items():
+        p = p.field(k, v)
+    # Points carry no distinguishing timestamp of their own. Without an
+    # explicit time, InfluxDB stamps every row of one write request with the
+    # same ingestion timestamp, so flows sharing MACHINE/ROUTER/proto tags
+    # overwrite each other in storage (silent data loss — observed: 53
+    # records in, 25 points stored). Assign a strictly increasing arrival
+    # timestamp per point instead; uniqueness also fixes multi-datagram
+    # bursts that used to need INFLX_SEPARATE_POINTS.
+    return p.time(_next_point_ts_ns(), write_precision=WritePrecision.NS)
+
+
+# ---- main loop ------------------------------------------------------------
+def _bind(port, family_note):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
+    sock.bind((BIND_IP, int(port)))
+    print(f"[collect] listening {family_note} on {BIND_IP}:{port}")
+    return sock
+
+
+def _handle(payload, kind, stats, write_api):
+    """Decode one datagram and write its flows. Returns records written."""
+    try:
+        if kind == "sflow":
+            dg = sflow.parse_datagram(payload)
+            flows = [sflow_to_canonical(f) for f in dg["flows"]]
+        else:
+            pkt = netflow_v5.parse_packet(payload)
+            flows = [netflow_v5_to_canonical(f, pkt["header"])
+                     for f in pkt["flows"]]
+    except (sflow.SFlowParseError, netflow_v5.NetFlowParseError) as e:
+        stats["parse_errors"] += 1
+        if (stats["parse_errors"] in (1, 10, 100)
+                or stats["parse_errors"] % 1000 == 0):
+            print(f"[warn] {kind} parse error #{stats['parse_errors']}: {e}",
+                  flush=True)
+        return 0
+
+    if not flows:
+        stats["datagrams_no_flows"] += 1
+        return 0
+
+    points = [point_from_data(record_to_point_data(f)) for f in flows]
+    try:
+        write_api.write(bucket=BUCKET, org=ORG, record=points)
+    except Exception as e:
+        stats["write_errors"] += 1
+        print(f"[error] influx write failed ({len(points)} points): {e}",
+              flush=True)
+        return 0
+
+    stats["packets"] += 1
+    stats["records"] += len(points)
+    if stats["records"] // RECORD_STAT_EVERY != (
+            stats["records"] - len(points)) // RECORD_STAT_EVERY:
+        print(f"[stat] {stats['packets']} datagrams, {stats['records']} "
+              f"records, {stats['parse_errors']} parse errors, "
+              f"{stats['write_errors']} write errors", flush=True)
+    if INFLX_SEPARATE_POINTS > 0:
+        time.sleep(INFLX_SEPARATE_POINTS)
+    return len(points)
+
+
+def main():
+    missing = [name for name, val in
+               (("INFLUX_TOKEN", TOKEN), ("INFLUX_BUCKET", BUCKET),
+                ("INFLUX_ORG", ORG), ("INFLUX_URL", URL))
+               if val == "NotPresent"]
+    if missing:
+        print(f"[fatal] missing configuration: {', '.join(missing)} "
+              f"(see NetFlowInflux.env)", file=sys.stderr)
+        return 1
+
+    socks = {}
+    if NETFLOW_PORT.lower() not in ("off", "none", ""):
+        socks[_bind(NETFLOW_PORT, "NetFlow v5")] = "netflow_v5"
+    if SFLOW_PORT.lower() not in ("off", "none", ""):
+        socks[_bind(SFLOW_PORT, "sFlow v5")] = "sflow"
+    if not socks:
+        print("[fatal] both listeners disabled", file=sys.stderr)
+        return 1
+
+    client = influxdb_client.InfluxDBClient(URL, TOKEN, ORG)
+    write_api = client.write_api(write_options=SYNCHRONOUS)
+
+    stats = {"packets": 0, "records": 0, "parse_errors": 0,
+             "write_errors": 0, "datagrams_no_flows": 0}
+    print(f"[collect] ready -> influx {URL} bucket={BUCKET} org={ORG} "
+          f"measurement={MEASUREMENT}-script "
+          f"tags MACHINE={MACHINE_TAG} ROUTER={ROUTER_TAG} "
+          f"ip2loc={'on' if USE_IP2LOC else 'off'}", flush=True)
+
+    try:
+        while True:
+            readable, _, _ = select.select(list(socks), [], [], 30)
+            for sock in readable:
+                payload, _addr = sock.recvfrom(65535)
+                _handle(payload, socks[sock], stats, write_api)
+    except KeyboardInterrupt:
+        pass
+    print(f"[stop] {stats}", flush=True)
+    client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

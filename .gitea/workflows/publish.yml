@@ -1,0 +1,55 @@
+name: publish-image
+# Runs on the NEKOS site runner (label debian13:host -> host mode, real
+# Docker daemon on the box). Chosen over the FUMOS kaniko tier because
+# fumos-a2 job pods cannot hairpin to the tea.shupogaki.org public IP.
+# CI (ci.yml) gates merges to main; a green pipeline is the precondition.
+# Non-main branch pushes build without pushing: validates the Dockerfile
+# end-to-end without polluting the registry.
+"on":
+  push:
+    branches:
+      - main
+      - sflow-support
+    paths:
+      - "Docker/**"
+      - ".gitea/workflows/publish.yml"
+  workflow_dispatch: {}
+
+jobs:
+  publish:
+    runs-on: debian13
+    env:
+      REGISTRY: tea.shupogaki.org
+      IMAGE: yuruc3/opnsense-netflow-export
+    steps:
+      - name: clone repo at exact sha
+        run: |
+          set -eu
+          rm -rf src
+          git clone --quiet --no-checkout \
+            https://tea.shupogaki.org/YuruC3/OPNsense-NetFlow-export.git src
+          git -C src checkout --quiet "$GITHUB_SHA"
+      - name: build and push
+        env:
+          PKG_TOKEN: "${{ secrets.PACKAGE_TOKEN }}"
+          BRANCH: "${{ github.ref_name }}"
+        run: |
+          set -eu
+          SHORT=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
+          docker build -f src/Docker/Dockerfile \
+            -t "${REGISTRY}/${IMAGE}:latest" \
+            -t "${REGISTRY}/${IMAGE}:${SHORT}" \
+            src/Docker
+          if [ "$BRANCH" = "main" ]; then
+            if [ -z "$PKG_TOKEN" ]; then
+              echo "::error::repo secret PACKAGE_TOKEN (write:package scope) is not set; cannot publish"
+              exit 1
+            fi
+            printf '%s' "$PKG_TOKEN" | docker login "$REGISTRY" -u yuruc3 --password-stdin
+            docker push "${REGISTRY}/${IMAGE}:latest"
+            docker push "${REGISTRY}/${IMAGE}:${SHORT}"
+            echo "published ${IMAGE}:latest and :${SHORT}"
+          else
+            echo "non-main branch (${BRANCH}); image built, not pushed"
+          fi
+          docker image rm "${REGISTRY}/${IMAGE}:latest" "${REGISTRY}/${IMAGE}:${SHORT}" >/dev/null 2>&1 || true

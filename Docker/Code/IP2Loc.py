@@ -2,7 +2,7 @@ import os
 from typing import Annotated
 
 # Database path: env-overridable, defaults to the Docker/working-dir copy.
-DB_PATH = os.getenv("IP2LOC_DB", "IP2LOCATION-LITE-DB9.BIN")
+DB_PATH = os.getenv("IP2LOC_DB", "IP2LOCATION-LITE-DB11.BIN")
 
 _db = None
 _db_failed = False

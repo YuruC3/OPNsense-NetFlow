@@ -18,13 +18,29 @@ if ! id -u "$USER" >/dev/null 2>&1; then
     adduser -D -u "$PUID" -G "$GROUP" "$USER"
 fi
 
-# Download IP2Location database (optional; country lookups stay off without it)
+# Download IP2Location database (optional; country lookups stay off without it).
+# Note: ip2location.com now serves a ZIP bundle (LICENSE/README + the .BIN)
+# instead of a raw BIN — detect the PK zip magic and extract, or the zip gets
+# saved under a .BIN name and the reader silently disables country lookups.
 if [ -n "$IP2LOC_TOKEN" ]; then
-    wget -q -O "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp" \
-        "https://www.ip2location.com/download/?token=${IP2LOC_TOKEN}&file=DB9LITEBIN" \
-        && [ -s "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp" ] \
-        && mv "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp" "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN" \
-        || { echo "[entrypoint] IP2Location download failed; continuing without it"; rm -f "$CHOWNPATH/IP2LOCATION-LITE-DB9.BIN.tmp"; }
+    BIN="$CHOWNPATH/IP2LOCATION-LITE-DB11.BIN"
+    if wget -q -O "$BIN.dl" \
+        "https://www.ip2location.com/download/?token=${IP2LOC_TOKEN}&file=DB11LITEBIN" \
+        && [ -s "$BIN.dl" ]; then
+        if [ "$(head -c 2 "$BIN.dl")" = "PK" ]; then
+            unzip -p "$BIN.dl" "*.BIN" > "$BIN.tmp" 2>/dev/null
+        else
+            cp "$BIN.dl" "$BIN.tmp"
+        fi
+        if [ -s "$BIN.tmp" ]; then
+            mv "$BIN.tmp" "$BIN"
+        else
+            echo "[entrypoint] IP2Location download produced no usable BIN; continuing without it"
+        fi
+    else
+        echo "[entrypoint] IP2Location download failed; continuing without it"
+    fi
+    rm -f "$BIN.dl" "$BIN.tmp"
 fi
 
 # Fix permissions

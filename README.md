@@ -18,6 +18,16 @@ pip install -r requirements.txt
 
 Then change InfluxDB variables.
 
+### InfluxDB tags
+Every point is tagged `MACHINE` (the collector host) and `ROUTER` (the
+exporting router). `ROUTER` is derived per packet: from the sFlow
+agent-address in the datagram header (on VyOS that is
+`set system sflow agent-address <ip>`), or, for NetFlow v5 (which has no
+agent field), from the UDP source address of the export packet. Set
+`INFLUX_ROUTER_TAG` only as a fallback for records that carry neither.
+This makes single-router queries possible, e.g.
+`|> filter(fn: (r) => r.ROUTER == "192.0.2.1")`.
+
 ### INFLUXDB.py vs INFLUXDBmthrd.py
 First one runs on one thread and should work when there isn't much data on the network.
 

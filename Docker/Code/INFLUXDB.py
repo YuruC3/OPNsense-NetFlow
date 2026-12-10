@@ -23,6 +23,7 @@ Environment (see NetFlowInflux.env):
   USE_IP2LOC                              "1" enables country lookups
 """
 
+import functools
 import ipaddress
 import os
 import select
@@ -121,6 +122,72 @@ def sflow_to_canonical(flow):
     return rec
 
 
+# ---- address classification -----------------------------------------------
+# *_Type fields classify each address so internal-only traffic is directly
+# filterable (r.dstAddrType == "RFC1918"). Note ipaddress.is_private also
+# covers loopback, link-local, 0.0.0.0 and TEST-NET ranges, so those are
+# checked explicitly first and "RFC1918" means the three RFC1918 nets only.
+_RFC1918_NETS = (ipaddress.ip_network("10.0.0.0/8"),
+                 ipaddress.ip_network("172.16.0.0/12"),
+                 ipaddress.ip_network("192.168.0.0/16"))
+ULA_V6_NET = ipaddress.ip_network("fc00::/7")
+
+
+def _ip4_classifier(ip):
+    """Classify a parsed IPv4Address. Never raises, never exits."""
+    if ip.is_multicast:
+        return "Multicast"
+    if ip.is_unspecified:
+        return "Unspecified"      # 0.0.0.0: nextHop of directly-connected v5 flows
+    if ip.is_loopback:
+        return "Loopback"
+    if ip.is_link_local:
+        return "LinkLocal"
+    if any(ip in net for net in _RFC1918_NETS):
+        return "RFC1918"
+    if ip.is_global:
+        return "Global"
+    return "Reserved"             # TEST-NETs, benchmarking, 240/4, ...
+
+
+def _ip6_classifier(ip):
+    """Classify a parsed IPv6Address. is_private is replaced by the
+    explicit buckets (ULA/LinkLocal/...) because it swallows them all."""
+    if ip.is_multicast:
+        return "Multicast"
+    if ip.is_unspecified:
+        return "Unspecified"      # ::
+    if ip.is_loopback:
+        return "Loopback"         # ::1
+    if ip.is_link_local:
+        return "LinkLocal"        # fe80::/10
+    if ip.ipv4_mapped is not None:
+        return "IPv4Mapped"       # ::ffff:a.b.c.d
+    if ip.sixtofour is not None:
+        return "6to4"             # 2002::/16
+    if ip in ULA_V6_NET:
+        return "ULA"              # fc00::/7 (v6 counterpart of RFC1918)
+    if ip.is_global:
+        return "Global"
+    return "Reserved"
+
+
+def _ip_classifier_uncached(input_ip):
+    """IP string -> class label; parses once and dispatches by version.
+    Empty/missing/unparseable addresses (sFlow switch records) -> "NA"."""
+    try:
+        ip = ipaddress.ip_address(input_ip)
+    except ValueError:
+        return "NA"
+    return _ip6_classifier(ip) if ip.version == 6 else _ip4_classifier(ip)
+
+
+# Real traffic reuses addresses heavily (hot src/dst talkers), so the
+# ~5 us/call parse is cached; lru_cache is C-implemented, hits cost
+# ~0.1 us. 65536 entries bound memory to a few MB worst case.
+_ip_classifier = functools.lru_cache(maxsize=65536)(_ip_classifier_uncached)
+
+
 # ---- InfluxDB point building ----------------------------------------------
 _POINT_SEQ_NS = 0
 
@@ -147,8 +214,11 @@ def record_to_point_data(rec):
     tags = {"MACHINE": MACHINE_TAG, "ROUTER": router}
     fields = {
         "dstAddr": rec.get("dstAddr") or "",
+        "dstAddrType": _ip_classifier(rec.get("dstAddr")),
         "srcAddr": rec.get("srcAddr") or "",
+        "srcAddrType": _ip_classifier(rec.get("srcAddr")),
         "nextHop": rec.get("nextHop") or "",
+        "nextHopType": _ip_classifier(rec.get("nextHop")),
         "inPackt": int(rec.get("inPackt") or 0),
         "outPakt": int(rec.get("outPakt") or 0),
         "srcPort": int(rec.get("srcPort") or 0),

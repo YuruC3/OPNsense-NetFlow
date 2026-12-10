@@ -96,5 +96,56 @@ class RouterTagTests(unittest.TestCase):
             self.assertIn("ROUTER=198.51.100.7", p.to_line_protocol())
 
 
+class IPTypeTests(unittest.TestCase):
+    """*_Type fields classify addresses (internal-only traffic must be
+    directly filterable). Empty/missing addresses — normal for sFlow
+    switch records — must yield "NA", never an exception; the label set
+    is always str so the InfluxDB field type is stable."""
+
+    CASES = {
+        "10.0.0.1": "RFC1918",
+        "172.16.0.1": "RFC1918",
+        "192.168.1.5": "RFC1918",
+        "172.32.0.1": "Global",          # just outside 172.16/12
+        "8.8.8.8": "Global",
+        "2001:4860:4860::8888": "Global",
+        "0.0.0.0": "Unspecified",        # v5 nextHop for direct routes
+        "127.0.0.1": "Loopback",
+        "169.254.1.1": "LinkLocal",
+        "224.0.0.1": "Multicast",
+        "198.51.100.7": "Reserved",      # TEST-NET-2, not RFC1918
+        "fc00::1": "ULA",
+        "fe80::1": "LinkLocal",
+        "::1": "Loopback",
+        "ff02::1": "Multicast",
+        "::ffff:10.0.0.1": "IPv4Mapped",
+        "2002:c000::": "6to4",
+        "": "NA",
+    }
+
+    def test_classifier_labels(self):
+        for addr, want in self.CASES.items():
+            self.assertEqual(INFLUXDB._ip_classifier(addr), want, addr)
+
+    def test_missing_or_garbage_address_is_na(self):
+        for bad in (None, "", "not-an-ip"):
+            self.assertEqual(INFLUXDB._ip_classifier(bad), "NA", repr(bad))
+        rec = {"srcAddr": "10.0.0.1", "inPackt": 1, "outPakt": 1}
+        fields = INFLUXDB.record_to_point_data(rec)["fields"]
+        self.assertEqual(fields["dstAddrType"], "NA")
+        self.assertEqual(fields["nextHopType"], "NA")
+        self.assertEqual(fields["srcAddrType"], "RFC1918")
+
+    def test_record_fields_are_consistent_strings(self):
+        rec = {"srcAddr": "10.0.0.1", "dstAddr": "8.8.8.8",
+               "nextHop": "10.255.0.1", "inPackt": 1, "outPakt": 1}
+        fields = INFLUXDB.record_to_point_data(rec)["fields"]
+        self.assertEqual(fields["srcAddrType"], "RFC1918")
+        self.assertEqual(fields["dstAddrType"], "Global")
+        self.assertEqual(fields["nextHopType"], "RFC1918")
+        for key in ("srcAddrType", "dstAddrType", "nextHopType"):
+            self.assertIsInstance(fields[key], str, key)
+
+
 if __name__ == "__main__":
     unittest.main()

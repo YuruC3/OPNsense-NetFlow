@@ -147,8 +147,11 @@ def record_to_point_data(rec):
     tags = {"MACHINE": MACHINE_TAG, "ROUTER": router}
     fields = {
         "dstAddr": rec.get("dstAddr") or "",
+        "dstAddrRFC1918": ip_address(rec.get("dstAddr")).is_private or "False",
         "srcAddr": rec.get("srcAddr") or "",
+        "srcAddrRFC1918": ip_address(rec.get("srcAddr")).is_private or "False",
         "nextHop": rec.get("nextHop") or "",
+        "nextHopRFC1918": ip_address(rec.get("nextHop")).is_private or "False",
         "inPackt": int(rec.get("inPackt") or 0),
         "outPakt": int(rec.get("outPakt") or 0),
         "srcPort": int(rec.get("srcPort") or 0),

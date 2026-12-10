@@ -10,6 +10,18 @@ Then you need to get your **Token**. You can find it [here](https://lite.ip2loca
 
 Then pass that token as ```IP2LOC_TOKEN``` environment variable to the container
 
+## Docker
+
+Run the collector in a container with:
+
+```
+cp docker-compose.example.yaml compose.yaml
+cp NetFlowInflux.env .env    # fill in the values, never commit .env
+docker compose up -d
+```
+
+All environment variables are explained in [ENVIRONMENT.md](ENVIRONMENT.md).
+
 ## Python script
 Install required modules with 
 ```

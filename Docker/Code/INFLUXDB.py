@@ -13,7 +13,11 @@ inptName/outptName fields.)
 Environment (see NetFlowInflux.env):
   INFLUX_TOKEN, INFLUX_BUCKET, INFLUX_ORG, INFLUX_URL, INFLUX_MEASUREMENT
       (legacy short names token/bucket/org/url/measurement also accepted)
-  INFLUX_MACHINE_TAG, INFLUX_ROUTER_TAG   (default: hostname)
+  INFLUX_MACHINE_TAG                      (default: hostname)
+  INFLUX_ROUTER_TAG                       fallback ONLY. The ROUTER tag is
+      normally derived per datagram: sFlow agent-address from the packet
+      header (VyOS: "set system sflow agent-address ..."), or the UDP
+      source IP of a NetFlow v5 export (v5 carries no agent field).
   NETFLOW_PORT / SFLOW_PORT               (set one to "off" to disable)
   INFLX_SEPARATE_POINTS                   seconds to sleep between writes
   USE_IP2LOC                              "1" enables country lookups
@@ -133,7 +137,14 @@ def _next_point_ts_ns():
 def record_to_point_data(rec):
     """Canonical record -> plain dict {tags, fields} (unit-testable
     without an InfluxDB client)."""
-    tags = {"MACHINE": MACHINE_TAG, "ROUTER": ROUTER_TAG}
+    # ROUTER identifies the exporting router per datagram so a single
+    # device is filterable in queries: sFlow carries its configured
+    # agent-address in the header (agentIP, already parsed by sflow.py);
+    # NetFlow v5 packets have no agent field, so the UDP peer address
+    # (exporterIP, stamped in _handle) is used. INFLUX_ROUTER_TAG is a
+    # fallback for records that carry neither (legacy/manual injection).
+    router = rec.get("agentIP") or rec.get("exporterIP") or ROUTER_TAG
+    tags = {"MACHINE": MACHINE_TAG, "ROUTER": router}
     fields = {
         "dstAddr": rec.get("dstAddr") or "",
         "srcAddr": rec.get("srcAddr") or "",
@@ -195,7 +206,7 @@ def _bind(port, family_note):
     return sock
 
 
-def _handle(payload, kind, stats, write_api):
+def _handle(payload, kind, stats, write_api, peer_ip=""):
     """Decode one datagram and write its flows. Returns records written."""
     try:
         if kind == "sflow":
@@ -205,6 +216,10 @@ def _handle(payload, kind, stats, write_api):
             pkt = netflow_v5.parse_packet(payload)
             flows = [netflow_v5_to_canonical(f, pkt["header"])
                      for f in pkt["flows"]]
+            # NetFlow v5 has no agent-address in the packet; remember who
+            # actually sent it (used as the ROUTER tag downstream).
+            for f in flows:
+                f["exporterIP"] = peer_ip
     except (sflow.SFlowParseError, netflow_v5.NetFlowParseError) as e:
         stats["parse_errors"] += 1
         if (stats["parse_errors"] in (1, 10, 100)
@@ -264,15 +279,17 @@ def main():
              "write_errors": 0, "datagrams_no_flows": 0}
     print(f"[collect] ready -> influx {URL} bucket={BUCKET} org={ORG} "
           f"measurement={MEASUREMENT}-script "
-          f"tags MACHINE={MACHINE_TAG} ROUTER={ROUTER_TAG} "
+          f"tags MACHINE={MACHINE_TAG} "
+          f"ROUTER=<agent-address/exporter per datagram, fallback "
+          f"{ROUTER_TAG}> "
           f"ip2loc={'on' if USE_IP2LOC else 'off'}", flush=True)
 
     try:
         while True:
             readable, _, _ = select.select(list(socks), [], [], 30)
             for sock in readable:
-                payload, _addr = sock.recvfrom(65535)
-                _handle(payload, socks[sock], stats, write_api)
+                payload, addr = sock.recvfrom(65535)
+                _handle(payload, socks[sock], stats, write_api, addr[0])
     except KeyboardInterrupt:
         pass
     print(f"[stop] {stats}", flush=True)

@@ -3,3 +3,5 @@ __pycache__
 IP2Location
 flows
 old
+.env
+compose.yaml

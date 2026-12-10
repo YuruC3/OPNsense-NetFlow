@@ -1,0 +1,31 @@
+# Example deployment for the NetFlow/sFlow -> InfluxDB collector.
+#
+#   cp docker-compose.example.yaml compose.yaml
+#   cp NetFlowInflux.env .env        # then fill in .env — never commit it
+#   docker compose up -d
+#
+# All variables are documented in ENVIRONMENT.md.
+
+services:
+  netflow-collector:
+    image: tea.shupogaki.org/yuruc3/opnsense-netflow-export:latest
+    container_name: netflow-collector
+    restart: unless-stopped
+
+    ports:
+      - "2055:2055/udp"   # NetFlow v5 listener
+      - "6343:6343/udp"   # sFlow v5 listener
+
+    # Required config lives here (INFLUX_URL, INFLUX_TOKEN, INFLUX_ORG,
+    # INFLUX_BUCKET, ...). Keep secrets in .env, which is gitignored.
+    env_file: .env
+
+    volumes:
+      # Persist the IP2Location BIN across recreates. Without this, every
+      # `docker compose down && up` (e.g. after an image update) re-downloads
+      # it and burns one of the 5 free ip2location downloads per 24h.
+      - /srv/docker/netflow/parser:/netflowParser
+
+    environment:
+      PUID: "1600"        # run-as user id inside the container
+      PGID: "1600"        # run-as group id inside the container

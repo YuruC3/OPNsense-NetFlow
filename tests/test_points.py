@@ -147,5 +147,48 @@ class IPTypeTests(unittest.TestCase):
             self.assertIsInstance(fields[key], str, key)
 
 
+class NextHopFallbackTests(unittest.TestCase):
+    """Issue #15: psample-based sFlow agents (VyOS) never emit the
+    SFLFLOW_EX_ROUTER/_EX_GATEWAY elements, so the decoded nextHop is
+    empty and nextHopType lands on NA. The exporting agent *is* the
+    router that forwarded the sampled packet, so fall back to its
+    address. A router/gateway element's nextHop wins; NetFlow v5 keeps
+    its wire value untouched (0.0.0.0 for direct routes stays per #14)."""
+
+    @staticmethod
+    def _rec(**extra):
+        rec = {"srcAddr": "10.0.0.1", "dstAddr": "10.0.0.2", "nextHop": "",
+               "inPackt": 1, "outPakt": 1, "srcPort": 1, "dstPort": 2,
+               "tcpFlags": 0, "tos": 0, "srcAS": 0, "dstAS": 0,
+               "srcMask": 0, "dstMask": 0, "protoNum": 6}
+        rec.update(extra)
+        return rec
+
+    def test_sflow_nexthop_falls_back_to_agent_ip(self):
+        fields = INFLUXDB.record_to_point_data(
+            self._rec(source="sflow", agentIP="192.168.10.1"))["fields"]
+        self.assertEqual(fields["nextHop"], "192.168.10.1")
+        self.assertEqual(fields["nextHopType"], "RFC1918")
+
+    def test_decoded_router_element_wins_over_agent_ip(self):
+        fields = INFLUXDB.record_to_point_data(
+            self._rec(source="sflow", agentIP="192.168.10.1",
+                      nextHop="203.0.113.7"))["fields"]
+        self.assertEqual(fields["nextHop"], "203.0.113.7")
+        self.assertEqual(fields["nextHopType"], "Reserved")
+
+    def test_netflow_wire_nexthop_untouched(self):
+        fields = INFLUXDB.record_to_point_data(
+            self._rec(source="netflow", nextHop="0.0.0.0"))["fields"]
+        self.assertEqual(fields["nextHop"], "0.0.0.0")
+        self.assertEqual(fields["nextHopType"], "Unspecified")
+
+    def test_sflow_without_agent_ip_stays_na(self):
+        fields = INFLUXDB.record_to_point_data(
+            self._rec(source="sflow"))["fields"]
+        self.assertEqual(fields["nextHop"], "")
+        self.assertEqual(fields["nextHopType"], "NA")
+
+
 if __name__ == "__main__":
     unittest.main()

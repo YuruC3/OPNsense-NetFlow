@@ -25,6 +25,17 @@ that RFC 3176-era parsers get wrong:
     L3/L4 information must be decoded from the captured bytes itself
     (hsflowd does not send separate IPv4/IPv6 header elements; the old
     1002/1003 elements are still accepted for other senders).
+  - Flow element formats exist in two generations: RFC 3176-era senders
+    number raw ethernet / bare IPv4 / bare IPv6 header elements
+    1001/1002/1003, while current host-sflow uses 1001/1002/1003 for
+    SWITCH / ROUTER / GATEWAY and 2/3/4 for ethernet / IPv4 / IPv6.
+    ROUTER (1002) and GATEWAY (1003) are the elements that carry the
+    NetFlow-style nextHop (plus subnet masks, respectively BGP AS path);
+    earlier versions of this parser skipped them (issue #15). hsflowd
+    emits them only when it can do a FIB/BGP lookup — plain psample
+    captures (VyOS kernel sampling) contain just format 1 header
+    elements, so nextHop is genuinely absent on the wire there.
+    Colliding formats are disambiguated by encoded element length.
   - Format 1043 (extended precision timestamp) gives real UNIX time in
     nanoseconds — far better than extrapolating agent uptime.
 
@@ -43,13 +54,33 @@ _FLOW_SAMPLE_EXPANDED = 3
 _COUNTER_SAMPLE = 2
 _COUNTER_SAMPLE_EXPANDED = 4
 
-# flow element formats (enterprise 0)
+# flow element formats (enterprise 0). Two generations coexist:
+#   RFC 3176-era senders (softflowd and friends): raw ethernet 1001,
+#     bare IPv4 header element 1002 (21 bytes), bare IPv6 1003 (58 bytes).
+#   current host-sflow numbering (sflow.h): ethernet 2, decoded IPv4 3,
+#     decoded IPv6 4, EX_SWITCH 1001, EX_ROUTER 1002, EX_GATEWAY 1003.
+# Formats 1001-1003 collide between the generations and each is
+# disambiguated by the encoded element length: the legacy header
+# elements have fixed unpadded lengths (21/58) and no current-generation
+# router/gateway/switch/ethernet length collides with them.
 _FL_HEADER = 1
-_FL_SWITCH = 2
-_FL_ETHERNET = 1001      # legacy (softflowd-style raw frame element)
-_FL_IPV4 = 1002          # legacy separate IPv4 header element
-_FL_IPV6 = 1003          # legacy separate IPv6 header element
+_FL_ETHERNET = 2         # current ethernet element; older drafts used 2 for switch
+_FL_IPV4 = 3             # current decoded-IPv4 element
+_FL_IPV6 = 4             # current decoded-IPv6 element
+_FL_EX_SWITCH = 1001     # current switch; legacy senders put raw frames here
+_FL_EX_ROUTER = 1002     # current router element (nextHop); legacy: IPv4 header
+_FL_EX_GATEWAY = 1003    # current gateway element (nextHop); legacy: IPv6 header
 _FL_PRECISION_TS = 1043  # extended precision timestamp (u64 ns since epoch)
+
+# exact encoded element lengths backing the disambiguation above
+_CUR_ETH_LEN = 24        # SFLSampled_ethernet
+_CUR_IPV4_LEN = 32       # SFLSampled_ipv4
+_CUR_IPV6_LEN = 56       # SFLSampled_ipv6
+_SWITCH_LEN = 16         # SFLSwitch (identical in both generations)
+_ROUTER_LEN_V4 = 16      # af + IPv4 nextHop + src_mask + dst_mask
+_ROUTER_LEN_V6 = 28      # af + IPv6 nextHop + src_mask + dst_mask
+_GATEWAY_MIN_V4 = 32     # af + IPv4 nextHop + 4 words; AS path/communities add 4n
+_GATEWAY_MIN_V6 = 44
 
 # sFlow "internal interface" marker (sflow.h SFL_INTERNAL_INTERFACE)
 _IF_INTERNAL = 0x3FFFFFFF
@@ -262,6 +293,100 @@ def _decode_ethernet_element(blk, cur):
     _decode_frame(hdr, cur)
 
 
+def _decode_switch_element(blk, cur):
+    """SFLSwitch (16 bytes in both numbering generations):
+    src_vlan, src_priority, dst_vlan, dst_priority."""
+    sw = _Reader(bytes(blk))
+    src_vlan = sw.u32()
+    sw.u32()  # src priority
+    dst_vlan = sw.u32()
+    sw.u32()  # dst priority
+    if src_vlan and not cur["vlanIn"]:
+        cur["vlanIn"] = src_vlan
+    if dst_vlan and not cur["vlanOut"]:
+        cur["vlanOut"] = dst_vlan
+
+
+def _decode_cur_eth_element(blk, cur):
+    """Current-generation ethernet element (sflow.h SFLSampled_ethernet,
+    24 bytes): frame_length, src_mac (6 bytes + 2 padding), dst_mac
+    (6 bytes + 2 padding), ether_type. Decorates MAC/VLAN info only."""
+    r = _Reader(bytes(blk))
+    frame_len = r.u32()
+    if frame_len:
+        cur["frameLen"] = frame_len
+    cur["srcMAC"] = ":".join(f"{b:02x}" for b in r.block(6))
+    r.block(2)  # padding
+    cur["dstMAC"] = ":".join(f"{b:02x}" for b in r.block(6))
+    r.block(2)  # padding
+    r.u32()     # ether_type
+
+
+def _decode_ip4_content_element(blk, cur):
+    """Current-generation decoded IPv4 element (sflow.h SFLSampled_ipv4,
+    32 bytes): length, protocol, src, dst, src_port, dst_port,
+    tcp_flags, tos. Some agents send this instead of raw header elements."""
+    r = _Reader(bytes(blk))
+    cur["frameLen"] = r.u32()
+    cur["protoNum"] = r.u32()
+    cur["srcAddr"] = _ip4(r)
+    cur["dstAddr"] = _ip4(r)
+    cur["srcPort"] = r.u32()
+    cur["dstPort"] = r.u32()
+    cur["tcpFlags"] = r.u32()
+    cur["tos"] = r.u32()
+
+
+def _decode_ip6_content_element(blk, cur):
+    """Current-generation decoded IPv6 element (sflow.h SFLSampled_ipv6,
+    56 bytes): length, protocol, src, dst, src_port, dst_port,
+    tcp_flags, priority."""
+    r = _Reader(bytes(blk))
+    cur["frameLen"] = r.u32()
+    cur["protoNum"] = r.u32()
+    cur["srcAddr"] = _ip6(r)
+    cur["dstAddr"] = _ip6(r)
+    cur["srcPort"] = r.u32()
+    cur["dstPort"] = r.u32()
+    cur["tcpFlags"] = r.u32()
+    cur["tos"] = r.u32()  # traffic class / priority
+
+
+def _decode_router_element(blk, cur):
+    """SFLFLOW_EX_ROUTER (sflow.h SFLExtended_router, 16/28 bytes):
+    next-hop SFLAddress, src_mask, dst_mask. This is the element that
+    carries the NetFlow-style nextHop (issue #15)."""
+    r = _Reader(bytes(blk))
+    cur["nextHop"] = _maybe_ip(r)  # af + address
+    cur["srcMask"] = r.u32()
+    cur["dstMask"] = r.u32()
+
+
+def _decode_gateway_element(blk, cur):
+    """SFLFLOW_EX_GATEWAY (sflow.h SFLExtended_gateway):
+    next-hop SFLAddress, my_as, src_as, src_peer_as, AS path segments,
+    BGP communities, local preference. Also carries a nextHop; the BGP
+    data folds into srcAS/dstAS."""
+    r = _Reader(bytes(blk))
+    cur["nextHop"] = _maybe_ip(r)
+    r.u32()  # my_as (the router itself; already the ROUTER tag)
+    src_as = r.u32()
+    r.u32()  # src_peer_as
+    dst_as = 0
+    for _ in range(r.u32()):  # AS path segments
+        r.u32()  # segment type (SET/SEQ)
+        n = r.u32()
+        for _ in range(n):
+            dst_as = r.u32()
+    ncomm = r.u32()
+    r.block(ncomm * 4)  # BGP communities
+    r.u32()  # localpref
+    if src_as and not cur["srcAS"]:
+        cur["srcAS"] = src_as
+    if dst_as and not cur["dstAS"]:
+        cur["dstAS"] = dst_as
+
+
 def _new_record():
     return {
         "srcAddr": None, "dstAddr": None, "nextHop": None,
@@ -359,30 +484,69 @@ def _decode_flow_sample(blk, meta):
         elif fmt == _FL_PRECISION_TS:
             if enclen >= 8:
                 (ts_ns,) = struct.unpack_from("!Q", enc, 0)
-        elif fmt == _FL_SWITCH:
-            if cur is None:
-                cur = _new_record()
-            sw = _Reader(bytes(enc))
-            src_vlan = sw.u32()
-            sw.u32()  # src priority
-            dst_vlan = sw.u32()
-            sw.u32()  # dst priority
-            if src_vlan and not cur["vlanIn"]:
-                cur["vlanIn"] = src_vlan
-            if dst_vlan and not cur["vlanOut"]:
-                cur["vlanOut"] = dst_vlan
-        elif fmt in (_FL_IPV4, _FL_IPV6):
-            if cur is None:
-                cur = _new_record()
-            _decode_ip_element(bytes(enc), cur)
-            cur["hasHeader"] = True
         elif fmt == _FL_ETHERNET:
             if cur is None:
                 cur = _new_record()
-            _decode_ethernet_element(bytes(enc), cur)
+            if enclen == _CUR_ETH_LEN:
+                _decode_cur_eth_element(bytes(enc), cur)
+            else:
+                # older drafts put the switch element at format 2
+                _decode_switch_element(bytes(enc), cur)
+        elif fmt == _FL_IPV4:
+            if enclen != _CUR_IPV4_LEN:
+                raise SFlowParseError(
+                    f"unexpected IPv4 element length {enclen}")
+            if cur is None:
+                cur = _new_record()
+            _decode_ip4_content_element(bytes(enc), cur)
             cur["hasHeader"] = True
-        # everything else (router, gateway, extended stats, unknown
-        # vendors) is skipped by its consumed length
+        elif fmt == _FL_IPV6:
+            if enclen != _CUR_IPV6_LEN:
+                raise SFlowParseError(
+                    f"unexpected IPv6 element length {enclen}")
+            if cur is None:
+                cur = _new_record()
+            _decode_ip6_content_element(bytes(enc), cur)
+            cur["hasHeader"] = True
+        elif fmt == _FL_EX_SWITCH:
+            if cur is None:
+                cur = _new_record()
+            if enclen == _SWITCH_LEN:
+                _decode_switch_element(bytes(enc), cur)
+            else:
+                # RFC3176-era sender: raw frame element (softflowd)
+                _decode_ethernet_element(bytes(enc), cur)
+                cur["hasHeader"] = True
+        elif fmt == _FL_EX_ROUTER:
+            if enclen in (_ROUTER_LEN_V4, _ROUTER_LEN_V6):
+                if cur is None:
+                    cur = _new_record()
+                _decode_router_element(bytes(enc), cur)
+            else:
+                # RFC3176-era sender: bare IPv4 header element
+                if cur is None:
+                    cur = _new_record()
+                _decode_ip_element(bytes(enc), cur)
+                cur["hasHeader"] = True
+        elif fmt == _FL_EX_GATEWAY:
+            # gateway length is min + 4n and starts with af 1/2; the
+            # legacy bare-IPv6 header element (fixed 58 bytes) satisfies
+            # neither, so the two never collide.
+            af = struct.unpack_from("!I", enc, 0)[0] if enclen >= 4 else 0
+            gateway = ((af == 1 and enclen >= _GATEWAY_MIN_V4
+                        and (enclen - _GATEWAY_MIN_V4) % 4 == 0)
+                       or (af == 2 and enclen >= _GATEWAY_MIN_V6
+                           and (enclen - _GATEWAY_MIN_V6) % 4 == 0))
+            if cur is None:
+                cur = _new_record()
+            if gateway:
+                _decode_gateway_element(bytes(enc), cur)
+            else:
+                # RFC3176-era sender: bare IP header element
+                _decode_ip_element(bytes(enc), cur)  # raises on bogus length
+                cur["hasHeader"] = True
+        # unknown formats (extended stats, unknown vendors) are skipped
+        # by their consumed length
 
     close(cur)
     return flows

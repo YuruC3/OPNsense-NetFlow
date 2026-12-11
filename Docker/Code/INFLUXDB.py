@@ -217,8 +217,17 @@ def record_to_point_data(rec):
         "dstAddrType": _ip_classifier(rec.get("dstAddr")),
         "srcAddr": rec.get("srcAddr") or "",
         "srcAddrType": _ip_classifier(rec.get("srcAddr")),
-        "nextHop": rec.get("nextHop") or "",
-        "nextHopType": _ip_classifier(rec.get("nextHop")),
+        # nextHop: sFlow carries it in SFLFLOW_EX_ROUTER/_EX_GATEWAY flow
+        # elements (decoded since the issue #15 fix), but psample-based
+        # agents (VyOS) never emit those elements. When no router element
+        # was present, the exporting agent is the router that forwarded
+        # the sampled packet, so fall back to its address — same
+        # convention as the #11 ROUTER-tag derivation (agentIP is only
+        # set on sFlow records; NetFlow v5 keeps its wire next_hop,
+        # including 0.0.0.0 for directly-connected flows per issue #14).
+        "nextHop": rec.get("nextHop") or rec.get("agentIP") or "",
+        "nextHopType": _ip_classifier(rec.get("nextHop")
+                                       or rec.get("agentIP")),
         "inPackt": int(rec.get("inPackt") or 0),
         "outPakt": int(rec.get("outPakt") or 0),
         "srcPort": int(rec.get("srcPort") or 0),

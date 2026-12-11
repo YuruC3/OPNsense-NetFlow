@@ -331,5 +331,148 @@ class NetFlowV5Synthetic(unittest.TestCase):
             netflow_v5.parse_packet(self.build()[:40])
 
 
+class SFlowRouterGatewayElements(unittest.TestCase):
+    """Issue #15: SFLFLOW_EX_ROUTER (1002) and SFLFLOW_EX_GATEWAY (1003)
+    carry the forwarding next hop. VyOS/psample never emits them (hence
+    the empty nextHop report), so synthetic datagrams — element layout
+    per host-sflow sflow.h — lock the decode down."""
+
+    @staticmethod
+    def _hdr():
+        # minimal Ethernet header element; frame bytes never decode to L3
+        return _hdr_element(1, 100, 0, b"\x00" * 64)
+
+    @staticmethod
+    def _router_v4(ip, src_mask=24, dst_mask=32):
+        body = _u32(1) + socket.inet_aton(ip) + _u32(src_mask) + _u32(dst_mask)
+        return _flow_element(1002, body)
+
+    @staticmethod
+    def _router_v6(ip, src_mask=64, dst_mask=128):
+        body = (_u32(2) + socket.inet_pton(socket.AF_INET6, ip)
+                + _u32(src_mask) + _u32(dst_mask))
+        return _flow_element(1002, body)
+
+    @staticmethod
+    def _gateway_v4(ip, my_as, src_as, src_peer, segs, comms, local_pref=0):
+        body = (_u32(1) + socket.inet_aton(ip)
+                + _u32(my_as) + _u32(src_as) + _u32(src_peer)
+                + _u32(len(segs)))
+        for seg_type, asns in segs:
+            body += _u32(seg_type) + _u32(len(asns))
+            body += b"".join(_u32(a) for a in asns)
+        body += _u32(len(comms)) + b"".join(_u32(c) for c in comms)
+        body += _u32(local_pref)
+        return _flow_element(1003, body)
+
+    def _flow(self, elements):
+        flows = sflow.parse_datagram(
+            _datagram([_expanded_sample(elements)]))["flows"]
+        self.assertEqual(len(flows), 1)
+        return flows[0]
+
+    def test_router_v4_sets_next_hop_and_masks(self):
+        f = self._flow([self._hdr(), self._router_v4("192.168.10.1")])
+        self.assertEqual(f["nextHop"], "192.168.10.1")
+        self.assertEqual((f["srcMask"], f["dstMask"]), (24, 32))
+
+    def test_router_v6_sets_next_hop_and_masks(self):
+        f = self._flow([self._hdr(), self._router_v6("2001:db8::1")])
+        self.assertEqual(f["nextHop"], "2001:db8::1")
+        self.assertEqual((f["srcMask"], f["dstMask"]), (64, 128))
+
+    def test_gateway_v4_next_hop_and_as_numbers(self):
+        f = self._flow([self._hdr(), self._gateway_v4(
+            "10.10.0.1", 64512, 64510, 64511,
+            [(1, [64512]), (2, [15169, 64513])], [0x1122, 0x3344],
+            local_pref=200)])
+        self.assertEqual(f["nextHop"], "10.10.0.1")
+        self.assertEqual(f["srcAS"], 64510)
+        self.assertEqual(f["dstAS"], 64513)  # last ASN of last segment
+
+    def test_gateway_v6_minimal_length(self):
+        body = (_u32(2) + socket.inet_pton(socket.AF_INET6, "2001:db8::9")
+                + _u32(64512) + _u32(64510) + _u32(64511)  # my/src/src_peer AS
+                + _u32(0) + _u32(0) + _u32(0))             # no segs/comms, lp
+        f = self._flow([self._hdr(), _flow_element(1003, body)])
+        self.assertEqual(f["nextHop"], "2001:db8::9")
+        self.assertEqual(f["srcAS"], 64510)
+
+    def test_router_element_without_header_emits_no_flow(self):
+        # no captured header -> no flow record (matches record-splitting
+        # semantics for bare switch/router elements)
+        flows = sflow.parse_datagram(
+            _datagram([_expanded_sample([self._router_v4("10.0.0.1")])])
+        )["flows"]
+        self.assertEqual(flows, [])
+
+    def test_legacy_router_length_decodes_as_ip_element(self):
+        # RFC3176-era senders put a bare 21-byte IPv4 header element at
+        # format 1002; it must keep decoding as a header, not a router
+        body = (_u32(17) + socket.inet_aton("10.1.1.1")
+                + socket.inet_aton("10.1.1.2") + _u32(0) + b"\x00" * 5)
+        f = self._flow([_flow_element(1002, body)])
+        self.assertEqual(f["srcAddr"], "10.1.1.1")
+        self.assertEqual(f["dstAddr"], "10.1.1.2")
+        self.assertEqual(f["protoNum"], 17)
+        self.assertIsNone(f["nextHop"])
+
+    def test_legacy_gateway_length_decodes_as_v6_ip_element(self):
+        body = (_u32(0) + socket.inet_pton(socket.AF_INET6, "2001:db8::a")
+                + socket.inet_pton(socket.AF_INET6, "2001:db8::b")
+                + _u32(0) + _u32(17) + _u32(64) + b"\x00" * 10)
+        f = self._flow([_flow_element(1003, body)])
+        self.assertEqual(f["srcAddr"], "2001:db8::a")
+        self.assertEqual(f["dstAddr"], "2001:db8::b")
+        self.assertEqual(f["protoNum"], 17)
+        self.assertIsNone(f["nextHop"])
+
+    def test_switch_element_sets_vlans(self):
+        body = _u32(120) + _u32(0) + _u32(200) + _u32(0)
+        f = self._flow([self._hdr(), _flow_element(1001, body)])
+        self.assertEqual(f["vlanIn"], 120)
+        self.assertEqual(f["vlanOut"], 200)
+        self.assertIsNone(f["nextHop"])
+
+    def test_draft_switch_at_format_two(self):
+        # old drafts number the switch element 2; 16-byte body separates
+        # it from the current 24-byte ethernet element
+        body = _u32(120) + _u32(0) + _u32(200) + _u32(0)
+        f = self._flow([self._hdr(), _flow_element(2, body)])
+        self.assertEqual(f["vlanIn"], 120)
+        self.assertEqual(f["vlanOut"], 200)
+
+    def test_current_ethernet_element_decorates_flow(self):
+        body = (_u32(1500)
+                + bytes.fromhex("0a0b0c0d0e0f") + b"\x00\x00"
+                + bytes.fromhex("010203040506") + b"\x00\x00"
+                + _u32(0x0800))
+        f = self._flow([self._hdr(), _flow_element(2, body)])
+        self.assertEqual(f["srcMAC"], "0a:0b:0c:0d:0e:0f")
+        self.assertEqual(f["dstMAC"], "01:02:03:04:05:06")
+        self.assertEqual(f["frameLen"], 1500)
+
+    def test_current_ipv4_content_element(self):
+        body = (_u32(64) + _u32(17) + socket.inet_aton("10.2.2.2")
+                + socket.inet_aton("10.2.2.3") + _u32(1234) + _u32(5678)
+                + _u32(0) + _u32(0))
+        f = self._flow([_flow_element(3, body)])
+        self.assertEqual(f["srcAddr"], "10.2.2.2")
+        self.assertEqual(f["dstAddr"], "10.2.2.3")
+        self.assertEqual(f["protoNum"], 17)
+        self.assertEqual((f["srcPort"], f["dstPort"]), (1234, 5678))
+
+    def test_current_ipv6_content_element(self):
+        body = (_u32(64) + _u32(6)
+                + socket.inet_pton(socket.AF_INET6, "2001:db8::c")
+                + socket.inet_pton(socket.AF_INET6, "2001:db8::d")
+                + _u32(1234) + _u32(5678) + _u32(0x12) + _u32(0))
+        f = self._flow([_flow_element(4, body)])
+        self.assertEqual(f["srcAddr"], "2001:db8::c")
+        self.assertEqual(f["dstAddr"], "2001:db8::d")
+        self.assertEqual(f["protoNum"], 6)
+        self.assertEqual(f["tcpFlags"], 0x12)
+
+
 if __name__ == "__main__":
     unittest.main()

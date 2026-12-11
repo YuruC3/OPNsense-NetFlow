@@ -6,6 +6,7 @@ sent by hsflowd: agent 127.0.0.1 [agent-interface lo], ds eth2 ifIndex 4,
 sampling rate 1000, extended flow samples format 3).
 """
 import os
+import socket
 import struct
 import sys
 import unittest
@@ -85,6 +86,156 @@ class SFlowRealCapture(unittest.TestCase):
         for f in self.flows:
             self.assertRegex(f["srcMAC"], r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
             self.assertRegex(f["dstMAC"], r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+
+
+def _u8(v):
+    return struct.pack("!B", v)
+
+
+def _u32(v):
+    return struct.pack("!I", v)
+
+
+def _flow_element(fmt, body):
+    enc = _u32(fmt) + _u32(len(body)) + body
+    return enc + b"\x00" * ((-len(body)) % 4)
+
+
+def _hdr_element(proto, frame_len, stripped, hdr_bytes):
+    body = (_u32(proto) + _u32(frame_len) + _u32(stripped)
+            + _u32(len(hdr_bytes)) + hdr_bytes)
+    return _flow_element(1, body)
+
+
+def _expanded_sample(elements, input_val=3, output_val=0):
+    body = (_u32(1) + _u32(0) + _u32(4) + _u32(1000) + _u32(1000) + _u32(0)
+            + _u32(0) + _u32(input_val) + _u32(0) + _u32(output_val)
+            + _u32(len(elements)) + b"".join(elements))
+    return _u32(3) + _u32(len(body)) + body  # format 3, enterprise 0
+
+
+def _datagram(samples):
+    # host-sflow header layout: u32 sub_agent_id, sequence, up_time, ns
+    return (_u32(5) + _u32(1) + socket.inet_aton("10.0.0.1")
+            + _u32(100000) + _u32(7) + _u32(0) + _u32(len(samples))
+            + b"".join(samples))
+
+
+class SFlowContentHeaderElements(unittest.TestCase):
+    """Issue #16: header elements with framing protocol 11/12 (IPV4/IPV6
+    _CONTENT) carry a bare IP packet — no Ethernet header, no MACs.
+    Observed on SHUN (VyOS) for BFD/L3-sampled traffic; before the fix
+    these decoded to empty srcAddr/dstAddr."""
+
+    @staticmethod
+    def _udp4(src, dst, sport, dport, proto=17):
+        payload = struct.pack("!HHHH", sport, dport, 8, 0)
+        total = 20 + len(payload)
+        return (b"\x45\x00" + struct.pack("!H", total) + _u32(0)
+                + _u8(64) + _u8(proto) + b"\x00\x00"
+                + socket.inet_aton(src) + socket.inet_aton(dst) + payload)
+
+    @staticmethod
+    def _v6(src, dst, next_hdr, ext, payload):
+        return (b"\x60\x00\x00\x00" + struct.pack("!H", len(ext) + len(payload))
+                + _u8(next_hdr) + _u8(64)
+                + socket.inet_pton(socket.AF_INET6, src)
+                + socket.inet_pton(socket.AF_INET6, dst) + ext + payload)
+
+    @staticmethod
+    def _tcp(sport, dport, flags=0x12):
+        # data-offset byte and flags share the same u16 at offset 12
+        return struct.pack("!HHIIHHHH", sport, dport, 0, 0,
+                           (5 << 12) | flags, 1024, 0, 0)
+
+    @staticmethod
+    def _udp(sport, dport):
+        return struct.pack("!HHHH", sport, dport, 8, 0)
+
+    def test_ipv4_content_element_yields_addresses(self):
+        # mirrors the SHUN capture's BFD flows (hsflowd L3 sampling)
+        pkt = self._udp4("10.0.8.14", "10.0.8.13", 49155, 3784)
+        f = sflow.parse_datagram(
+            _datagram([_expanded_sample([_hdr_element(11, 70, 0, pkt)])])
+        )["flows"][0]
+        self.assertEqual(f["srcAddr"], "10.0.8.14")
+        self.assertEqual(f["dstAddr"], "10.0.8.13")
+        self.assertEqual(f["protoNum"], 17)
+        self.assertEqual((f["srcPort"], f["dstPort"]), (49155, 3784))
+        self.assertEqual(f["protocol"], 11)
+        self.assertEqual(f["frameLen"], 70)
+        # L3 capture: there are no MACs to report
+        self.assertIsNone(f["srcMAC"])
+        self.assertIsNone(f["dstMAC"])
+
+    def test_ipv6_content_element_yields_addresses(self):
+        pkt = self._v6("2001:db8::1", "2001:db8::2", 6, b"",
+                       self._tcp(51234, 443))
+        f = sflow.parse_datagram(
+            _datagram([_expanded_sample([_hdr_element(12, 80, 0, pkt)])])
+        )["flows"][0]
+        self.assertEqual(f["srcAddr"], "2001:db8::1")
+        self.assertEqual(f["dstAddr"], "2001:db8::2")
+        self.assertEqual(f["protoNum"], 6)
+        self.assertEqual((f["srcPort"], f["dstPort"]), (51234, 443))
+        self.assertEqual(f["tcpFlags"], 0x12)
+
+    def test_ipv6_content_extension_headers_walked(self):
+        # HOPOPT then UDP: protoNum must be 17 with ports, not HOPOPT/0
+        hopopt = _u8(17) + _u8(0) + b"\x00" * 6
+        pkt = self._v6("2001:db8::1", "2001:db8::2", 0, hopopt,
+                       self._udp(51234, 443))
+        f = sflow.parse_datagram(
+            _datagram([_expanded_sample([_hdr_element(12, 90, 0, pkt)])])
+        )["flows"][0]
+        self.assertEqual(f["protoNum"], 17)
+        self.assertEqual((f["srcPort"], f["dstPort"]), (51234, 443))
+
+    def test_ipv6_content_fragment_header_walked(self):
+        frag = _u8(6) + _u8(0) + b"\x00\x00" + _u32(1)
+        pkt = self._v6("2001:db8::1", "2001:db8::2", 44, frag,
+                       self._tcp(51234, 443))
+        f = sflow.parse_datagram(
+            _datagram([_expanded_sample([_hdr_element(12, 90, 0, pkt)])])
+        )["flows"][0]
+        self.assertEqual(f["protoNum"], 6)
+        self.assertEqual((f["srcPort"], f["dstPort"]), (51234, 443))
+
+    def test_ipv6_content_truncated_ext_no_crash(self):
+        # hopopt claiming a huge length (deep header cut off by strip):
+        # addresses still decode, ext walk stops, no exception
+        hopopt = _u8(17) + _u8(255) + b"\x00" * 6
+        pkt = self._v6("2001:db8::1", "2001:db8::2", 0, hopopt,
+                       self._tcp(51234, 443))
+        f = sflow.parse_datagram(
+            _datagram([_expanded_sample([_hdr_element(12, 90, 40, pkt[:60])])])
+        )["flows"][0]
+        self.assertEqual(f["srcAddr"], "2001:db8::1")
+        self.assertEqual(f["dstAddr"], "2001:db8::2")
+        self.assertEqual(f["protoNum"], 0)
+
+    def test_short_content_header_still_emits_flow(self):
+        # hlen shorter than an IP header: flow must still be emitted with
+        # frameLen intact, just without L3 detail
+        f = sflow.parse_datagram(
+            _datagram([_expanded_sample([_hdr_element(11, 128, 0, b"\x45\x00" + b"\x00" * 8)])])
+        )["flows"][0]
+        self.assertEqual(f["frameLen"], 128)
+        self.assertIsNone(f["srcAddr"])
+        self.assertIsNone(f["dstAddr"])
+
+    def test_ethernet_vlan_id_decoded(self):
+        # 802.1Q frame: VID lives in the TCI at off, not the inner ethertype
+        ip = self._udp4("10.1.1.1", "10.1.1.2", 1234, 5678)
+        frame = (b"\x01\x02\x03\x04\x05\x06" + b"\x0a\x0b\x0c\x0d\x0e\x0f"
+                 + struct.pack("!HH", 0x8100, 120) + struct.pack("!H", 0x0800)
+                 + ip)
+        f = sflow.parse_datagram(
+            _datagram([_expanded_sample([_hdr_element(1, 100, 0, frame)])])
+        )["flows"][0]
+        self.assertEqual(f["vlanIn"], 120)
+        self.assertEqual(f["srcAddr"], "10.1.1.1")
+        self.assertEqual((f["srcPort"], f["dstPort"]), (1234, 5678))
 
 
 class SFlowMalformed(unittest.TestCase):

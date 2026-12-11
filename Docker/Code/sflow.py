@@ -17,7 +17,12 @@ that RFC 3176-era parsers get wrong:
     sampling — what VyOS does).
   - The packet-header element (format 1) is:
     protocol, frame_length, stripped, header_length, header bytes.
-    L3/L4 information must be decoded from the captured frame itself
+    The framing protocol says where the capture starts: Ethernet (1)
+    begins at L2, but IPV4/IPV6_Content (11/12) begin at the bare IP
+    header — hsflowd uses those for L3/routed and tunnel-interface
+    sampling, which is why IPv6 flows used to land with empty
+    addresses when only the Ethernet path was decoded (issue #16).
+    L3/L4 information must be decoded from the captured bytes itself
     (hsflowd does not send separate IPv4/IPv6 header elements; the old
     1002/1003 elements are still accepted for other senders).
   - Format 1043 (extended precision timestamp) gives real UNIX time in
@@ -48,6 +53,11 @@ _FL_PRECISION_TS = 1043  # extended precision timestamp (u64 ns since epoch)
 
 # sFlow "internal interface" marker (sflow.h SFL_INTERNAL_INTERFACE)
 _IF_INTERNAL = 0x3FFFFFFF
+
+# header-element framing protocols (sflow.h SFLHeader_Protocol)
+_HDR_ETHERNET = 1        # capture starts at the L2 header (MACs present)
+_HDR_IPV4_CONTENT = 11   # capture starts at a bare IPv4 header (no L2)
+_HDR_IPV6_CONTENT = 12   # capture starts at a bare IPv6 header (no L2)
 
 # legacy IP header element payload lengths
 _IP_HDR_V4_LEN = 21
@@ -128,6 +138,48 @@ def _decode_l4(ip_bytes, off, cur):
             cur["tcpFlags"] = ip_bytes[off + 13]
 
 
+# IPv6 extension headers skipped to reach the real L4 header:
+# 0 hopopt, 43 routing, 44 frag, 51 AH, 60 dest-opts
+_V6_EXT = frozenset((0, 43, 44, 51, 60))
+
+
+def _decode_ip4(ip, cur):
+    """Bare IPv4 header: Ethernet payload or an IPV4_CONTENT capture."""
+    if len(ip) < 20:
+        return
+    ihl = (ip[0] & 0x0F) * 4
+    cur["protoNum"] = ip[9]
+    cur["tos"] = ip[1]
+    cur["srcAddr"] = str(ipaddress.IPv4Address(ip[12:16]))
+    cur["dstAddr"] = str(ipaddress.IPv4Address(ip[16:20]))
+    _decode_l4(ip, ihl, cur)
+
+
+def _decode_ip6(ip, cur):
+    """Bare IPv6 header: Ethernet payload or an IPV6_CONTENT capture.
+    Walks extension headers so protoNum/ports carry the real L4 PDU
+    instead of HOPOPT/0 when extension headers are present."""
+    if len(ip) < 40:
+        return
+    cur["tos"] = ((ip[0] & 0x0F) << 4) | (ip[1] >> 4)
+    cur["srcAddr"] = str(ipaddress.IPv6Address(ip[8:24]))
+    cur["dstAddr"] = str(ipaddress.IPv6Address(ip[24:40]))
+    proto = ip[6]
+    off = 40
+    while proto in _V6_EXT and off + 2 <= len(ip):
+        if proto == 44:  # fragment header: fixed 8 bytes
+            nxt, step = ip[off], 8
+        elif proto == 51:  # AH: (len + 2) four-byte words
+            nxt, step = ip[off], (ip[off + 1] + 2) * 4
+        else:  # hopopt / routing / dest-opts: (len + 1) eight-byte words
+            nxt, step = ip[off], (ip[off + 1] + 1) * 8
+        if off + step > len(ip):
+            break
+        proto, off = nxt, off + step
+    cur["protoNum"] = proto
+    _decode_l4(ip, off, cur)
+
+
 def _decode_frame(hdr, cur):
     """Decode a captured Ethernet frame: MACs, VLANs, IPv4/IPv6, L4."""
     if len(hdr) < 14:
@@ -138,24 +190,14 @@ def _decode_frame(hdr, cur):
     off = 14
     while eth_type in _ETH_TYPES_VLAN and len(hdr) >= off + 4:
         if not cur["vlanIn"]:
-            cur["vlanIn"] = struct.unpack_from("!H", hdr, off + 2)[0] & 0x0FFF
+            # TCI sits at off (VID = low 12 bits); inner ethertype at off+2
+            cur["vlanIn"] = struct.unpack_from("!H", hdr, off)[0] & 0x0FFF
         eth_type = struct.unpack_from("!H", hdr, off + 2)[0]
         off += 4
-    if eth_type == _ETH_TYPE_IPV4 and len(hdr) >= off + 20:
-        ip = hdr[off:]
-        ihl = (ip[0] & 0x0F) * 4
-        cur["protoNum"] = ip[9]
-        cur["tos"] = ip[1]
-        cur["srcAddr"] = str(ipaddress.IPv4Address(ip[12:16]))
-        cur["dstAddr"] = str(ipaddress.IPv4Address(ip[16:20]))
-        _decode_l4(ip, ihl, cur)
-    elif eth_type == _ETH_TYPE_IPV6 and len(hdr) >= off + 40:
-        ip = hdr[off:]
-        cur["protoNum"] = ip[6]
-        cur["tos"] = ((ip[0] & 0x0F) << 4) | (ip[1] >> 4)
-        cur["srcAddr"] = str(ipaddress.IPv6Address(ip[8:24]))
-        cur["dstAddr"] = str(ipaddress.IPv6Address(ip[24:40]))
-        _decode_l4(ip, 40, cur)
+    if eth_type == _ETH_TYPE_IPV4:
+        _decode_ip4(hdr[off:], cur)
+    elif eth_type == _ETH_TYPE_IPV6:
+        _decode_ip6(hdr[off:], cur)
 
 
 def _decode_ip_element(blk, cur):
@@ -179,17 +221,31 @@ def _decode_ip_element(blk, cur):
 
 def _decode_header_element(blk, cur):
     """FLOW_RECORD_HEADER (format 1) per current sflow.h:
-    protocol, frame_length, stripped, header_length, header bytes."""
+    protocol, frame_length, stripped, header_length, header bytes.
+
+    The framing protocol selects the layout of the captured bytes:
+    Ethernet (1) starts at L2, while IPV4/IPV6_Content (11/12) are
+    kernel/L3 captures that start straight at the IP header and carry
+    no MACs — decoding those as Ethernet produced empty addresses
+    (issue #16)."""
     h = _Reader(bytes(blk))
-    cur["protocol"] = h.u32()  # 1 = Ethernet (SFLHEADER_ETHERNET_ISO8023)
-    cur["frameLen"] = h.u32()  # original frame length before sampling
-    cur["stripped"] = h.u32()  # bytes stripped by the sender (FCS etc.)
+    cur["protocol"] = h.u32()
+    cur["frameLen"] = h.u32()
+    cur["stripped"] = h.u32()
     hlen = h.u32()
     if hlen > h.remaining():
         raise SFlowParseError(
             f"header element declares {hlen} bytes, only {h.remaining()} present"
         )
-    _decode_frame(bytes(h.block(hlen)), cur)
+    hdr = bytes(h.block(hlen))
+    proto = cur["protocol"]
+    if proto == _HDR_IPV4_CONTENT:
+        _decode_ip4(hdr, cur)
+    elif proto == _HDR_IPV6_CONTENT:
+        _decode_ip6(hdr, cur)
+    else:
+        # Ethernet (1) and any other framing that still starts at L2
+        _decode_frame(hdr, cur)
 
 
 def _decode_ethernet_element(blk, cur):

@@ -207,7 +207,7 @@
                     "config": {
                       "attribution": "carto.com",
                       "server": "custom",
-                      "url": "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=cb1_5o6w_1_1b2da5bfeb46d1687954b5f7"
+                      "url": "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=bruh"
                     },
                     "filterData": {
                       "id": "byRefId",

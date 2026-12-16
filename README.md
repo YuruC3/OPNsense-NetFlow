@@ -1,4 +1,6 @@
-# NetFlowV5 collector and InfluxDB and Grafana
+# NetFlow v5 and sFlow collector with InfluxDB and Grafana
+
+A dead simple collector for sFlow and NetFlow because other sFlow collectors like sFlow-RT. NFO uses docker to run the collector, InfluxDB as the historian, and Grafana to visualize the data. 
 
 It works.
 

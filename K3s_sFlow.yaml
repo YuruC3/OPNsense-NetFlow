@@ -1,0 +1,54 @@
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: host-sflow
+  namespace: <ChangeMe>
+spec:
+  selector:
+    matchLabels:
+      app: host-sflow
+  template:
+    metadata:
+      labels:
+        app: host-sflow
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+
+      tolerations:
+        - operator: Exists
+
+      containers:
+        - name: host-sflow
+          image: sflow/host-sflow:latest
+          env:
+            - name: COLLECTOR
+              value: "IP, or FQDN, of either NFO or other sFlow Collector"
+            - name: PORT
+              value: "6343"
+            - name: NET
+              value: "host"
+            - name: SAMPLING
+              value: "100"
+            - name: POLLING
+              value: "30"
+            - name: DROPMON
+              value: "disable"
+            - name: DEBUG
+              value: "info"
+
+          volumeMounts:
+            - mountPath: /run/containerd/containerd.sock
+              name: containerd-sock
+              readOnly: true
+
+      volumes:
+        - name: containerd-sock
+          hostPath:
+            # For K3s:
+            path: /run/k3s/containerd/containerd.sock
+
+            # For standard containerd installations:
+            # path: /run/containerd/containerd.sock
+            type: Socket

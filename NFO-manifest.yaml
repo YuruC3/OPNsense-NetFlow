@@ -1,0 +1,138 @@
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nfo-configmap
+  namespace: <ChangeMe>
+  labels:
+    project: nfo
+
+data:
+  INFLUX_URL: http://IP of the InfluxDB:8086
+  INFLUX_ORG: InfluxDB Organization
+  INFLUX_BUCKET: Bucket name
+  INFLUX_TOKEN: Token
+  INFLUX_MACHINE_TAG: NFO-MACHINE
+  USE_IP2LOC: "0"
+  IP2LOC_TOKEN: "Change Me to a token, if IP2Location is used"
+  INFLUX_ROUTER_TAG: NFO-ROUTER
+  NETFLOW_PORT: "2055"
+  SFLOW_PORT: "6343"
+
+
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nfo-deployment
+  namespace: <ChangeMe>
+  labels:
+    project: nfo
+     
+
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      podTask: nfo
+  template:
+    metadata:
+      labels:
+        podTask: nfo
+    spec:
+      dnsConfig:
+          nameservers:
+            - 1.1.1.3             
+      containers:
+        - name: nfo
+          image: tea.shupogaki.org/yuruc3/opnsense-netflow-export:latest
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: nfo-configmap   
+   
+          ports:
+
+            - name: netflow
+              protocol: UDP
+              containerPort: 2055
+
+            - name: sflow
+              protocol: UDP
+              containerPort: 6343
+
+
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nfo-networkpolicy
+  namespace: <ChangeMe>
+  labels:
+    project: nfo
+
+
+spec:
+  podSelector:
+    matchLabels:
+      podTask: nfo
+  egress:
+    # Allow all egress
+    # - {}
+    - to:
+      - ipBlock:
+          cidr: 0.0.0.0/0
+          except:
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+    - to:
+        - ipBlock:
+            cidr: IP of your InfluxDB/32
+      ports:
+        - protocol: TCP
+          port: 8086
+
+  ingress:
+      # Allow Egress to the internet
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+        - ipBlock:
+            cidr: 192.168.0.0/16
+        - ipBlock:
+            cidr: 172.16.0.0/12
+
+  policyTypes:
+    # - Ingress
+    - Egress              
+
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nfo-service
+  namespace: <ChangeMe>
+  labels:
+    project: nfo
+  annotations:
+    # I'm using MetalLB so change to either IP for your MetalLB or something else you use
+    metallb.io/loadBalancerIPs: 1.2.3.4,FF02::1
+    
+spec:
+  ipFamilyPolicy: PreferDualStack
+  selector:
+    podTask: nfo
+  type: LoadBalancer
+  ports:
+    - name: nfo-netflow
+      protocol: UDP
+      port: 2055
+    - name: nfo-sflow
+      protocol: UDP
+      port: 6343
+
+    
